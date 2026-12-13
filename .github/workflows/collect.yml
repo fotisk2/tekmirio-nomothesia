@@ -1,0 +1,50 @@
+name: Νομοθεσία
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/collect.yml']
+  schedule:
+    - cron: '7,37 17-21 * * 1-5'
+permissions:
+  contents: write
+concurrency:
+  group: nomothesia-publication
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check Athens time and prior access status
+        id: window
+        shell: bash
+        run: |
+          hour=$(TZ=Europe/Athens date +%H)
+          if [[ -f feed.json ]] && jq -e 'any(.sources[]; (.error // "") | contains("HTTP Error 403"))' feed.json >/dev/null; then
+            echo "Collection paused after access denial" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$GITHUB_EVENT_NAME" != schedule || "$hour" -ge 20 ]]; then echo "open=yes" >> "$GITHUB_OUTPUT"; fi
+      - name: Read official records
+        if: steps.window.outputs.open == 'yes'
+        id: collect
+        continue-on-error: true
+        run: |
+          /usr/bin/python3 -c 'from lxml import html' || sudo apt-get install -y python3-lxml
+          python=/usr/bin/python3
+          "$python" collect.py feed.json --pages 2 --limit 12
+      - name: Publish snapshot via GitHub contents API
+        if: steps.window.outputs.open == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -s feed.json
+          path="repos/$GITHUB_REPOSITORY/contents/feed.json"
+          prior=$(git rev-parse HEAD:feed.json 2>/dev/null || true)
+          jq -n --rawfile body feed.json --arg prior "$prior" '{message:"Publish legislative snapshot",content:($body|@base64)} + (if $prior!="" then {sha:$prior} else {} end)' | gh api --method PUT "$path" --input - --silent
+      - name: Report incomplete collection
+        if: steps.collect.outcome == 'failure'
+        run: exit 1
